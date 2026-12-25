@@ -1,0 +1,109 @@
+name: Sync Scanner Action
+
+# Keeps the scanner pins people copy on the newest release. The changes land through a pull
+# request that this workflow opens and merges by itself.
+
+on:
+  schedule:
+    # Match the HOL Guard scanner release cadence without polling excessively.
+    - cron: "20 */6 * * *"
+  pull_request:
+    paths:
+      - ".github/workflows/sync-scanner-action.yml"
+      - "CONTRIBUTING.md"
+      - "SCANNER_GUIDE.md"
+      - "scripts/sync-scanner-action.py"
+      - "tests/test-sync-scanner-action.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-scanner-action-${{ github.event.pull_request.number || 'main' }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check scanner action commit pins
+    runs-on: ubuntu-latest
+    outputs:
+      drift: ${{ steps.pins.outputs.drift }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Test scanner action sync
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -m unittest tests/test-sync-scanner-action.py
+
+      - name: Report scanner action pin drift
+        id: pins
+        run: |
+          set -o pipefail
+          python3 scripts/sync-scanner-action.py --check | tee "$RUNNER_TEMP/pins.txt" | tee -a "$GITHUB_STEP_SUMMARY"
+          if ! grep -q '^OK:' "$RUNNER_TEMP/pins.txt"; then echo "drift=true" >> "$GITHUB_OUTPUT"; fi
+
+  update:
+    name: Move the pins to the newest release
+    needs: check
+    if: >-
+      github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
+      needs.check.outputs.drift == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      BRANCH: automation/scanner-action
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Update the pins
+        run: |
+          set -euo pipefail
+          python3 scripts/sync-scanner-action.py | tee "$RUNNER_TEMP/pins.txt"
+          version=$(grep -oE 'v[0-9]+[.][0-9]+[.][0-9]+' "$RUNNER_TEMP/pins.txt" | head -n 1)
+          echo "TITLE=chore(scanner): pin scanner action $version" >> "$GITHUB_ENV"
+
+      # A run that stopped halfway leaves its branch behind. Start it again from main.
+      - name: Commit them to a branch
+        run: |
+          set -euo pipefail
+          base=$(git rev-parse HEAD)
+          git diff --name-only | while IFS= read -r path; do
+            jq -n --arg path "$path" --rawfile text "$path" '{path: $path, contents: ($text | @base64)}'
+          done | jq -s --arg repo "$GH_REPO" --arg branch "$BRANCH" --arg base "$base" --arg title "$TITLE" '{
+            query: "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }",
+            variables: {input: {
+              branch: {repositoryNameWithOwner: $repo, branchName: $branch},
+              expectedHeadOid: $base,
+              message: {headline: $title},
+              fileChanges: {additions: .}
+            }}
+          }' > "$RUNNER_TEMP/commit.json"
+          gh api -X DELETE "repos/$GH_REPO/git/refs/heads/$BRANCH" 2>/dev/null || true
+          gh api "repos/$GH_REPO/git/refs" -f "ref=refs/heads/$BRANCH" -f "sha=$base" --jq .ref
+          head=$(gh api graphql --input "$RUNNER_TEMP/commit.json" --jq .data.createCommitOnBranch.commit.oid)
+          echo "HEAD_SHA=$head" >> "$GITHUB_ENV"
+
+      - name: Open the pull request
+        run: |
+          set -euo pipefail
+          url=$(gh pr create --base main --head "$BRANCH" --title "$TITLE" \
+            --body "Moves the scanner pins people copy to the commit of the newest scanner action release.")
+          echo "PR=${url##*/}" >> "$GITHUB_ENV"
+
+      - name: Merge it
+        run: gh pr merge "$PR" --squash --delete-branch --match-head-commit "$HEAD_SHA" --subject "$TITLE (#$PR)" --body ""
